@@ -1,0 +1,11 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+python-multipart>=0.0.12
+faster-whisper>=1.1.0
+ctranslate2>=4.4.0
+numpy>=1.26.0
+psutil>=6.0.0
+sse-starlette>=2.1.0
+demucs>=4.0.0
+torch>=2.2.0
+torchaudio>=2.2.0
