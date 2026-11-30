@@ -63,6 +63,7 @@ def export_json(job: dict[str, Any], segments: list[dict[str, Any]]) -> str:
                 "start": seg["start_sec"],
                 "end": seg["end_sec"],
                 "text": seg["text"].strip(),
+                "gender": seg.get("gender"),
                 "words": seg.get("words", []),
             }
             for seg in segments

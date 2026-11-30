@@ -51,6 +51,7 @@ class TranscriptStore:
                     strict_zero_drop INTEGER DEFAULT 1,
                     isolate_bgm INTEGER DEFAULT 0,
                     demucs_model TEXT DEFAULT 'htdemucs',
+                    detect_gender INTEGER DEFAULT 0,
                     job_type TEXT DEFAULT 'transcribe',
                     status TEXT NOT NULL DEFAULT 'queued',
                     stage TEXT NOT NULL DEFAULT 'queued',
@@ -86,6 +87,7 @@ class TranscriptStore:
                     start_sec REAL NOT NULL,
                     end_sec REAL NOT NULL,
                     text TEXT NOT NULL,
+                    gender TEXT,
                     words_json TEXT NOT NULL DEFAULT '[]',
                     avg_logprob REAL,
                     no_speech_prob REAL
@@ -107,11 +109,19 @@ class TranscriptStore:
                 "bgm_path": "TEXT",
                 "isolate_bgm": "INTEGER DEFAULT 0",
                 "demucs_model": "TEXT DEFAULT 'htdemucs'",
+                "detect_gender": "INTEGER DEFAULT 0",
                 "job_type": "TEXT DEFAULT 'transcribe'",
             }
             for col_name, col_type in migrations.items():
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE jobs ADD COLUMN {col_name} {col_type}")
+
+            seg_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(segments)").fetchall()
+            }
+            if "gender" not in seg_cols:
+                conn.execute("ALTER TABLE segments ADD COLUMN gender TEXT")
 
     def create_job(
         self,
@@ -125,6 +135,7 @@ class TranscriptStore:
         config: dict[str, Any],
         isolate_bgm: bool = False,
         demucs_model: str = "htdemucs",
+        detect_gender: bool = False,
         job_type: str = "transcribe",
     ) -> dict[str, Any]:
         now = time.time()
@@ -133,9 +144,9 @@ class TranscriptStore:
                 """
                 INSERT INTO jobs (
                     id, filename, source_path, language, model_size, preset,
-                    strict_zero_drop, isolate_bgm, demucs_model, job_type,
+                    strict_zero_drop, isolate_bgm, demucs_model, detect_gender, job_type,
                     status, stage, config_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 'queued', ?, ?, ?)
                 """,
                 (
                     job_id,
@@ -147,6 +158,7 @@ class TranscriptStore:
                     1 if strict_zero_drop else 0,
                     1 if isolate_bgm else 0,
                     demucs_model,
+                    1 if detect_gender else 0,
                     job_type,
                     json.dumps(config),
                     now,
@@ -171,7 +183,7 @@ class TranscriptStore:
                 return None
             return self._row_to_job(row)
 
-    def list_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
+    def list_jobs(self, limit: int = 2000) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,)
@@ -235,8 +247,8 @@ class TranscriptStore:
                     """
                     INSERT INTO segments (
                         job_id, chunk_index, segment_index, start_sec, end_sec,
-                        text, words_json, avg_logprob, no_speech_prob
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        text, gender, words_json, avg_logprob, no_speech_prob
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         job_id,
@@ -245,6 +257,7 @@ class TranscriptStore:
                         seg["start_sec"],
                         seg["end_sec"],
                         seg["text"],
+                        seg.get("gender"),
                         json.dumps(seg.get("words", []), ensure_ascii=False),
                         seg.get("avg_logprob"),
                         seg.get("no_speech_prob"),
@@ -325,5 +338,6 @@ class TranscriptStore:
         d = dict(row)
         d["strict_zero_drop"] = bool(d.get("strict_zero_drop", 1))
         d["isolate_bgm"] = bool(d.get("isolate_bgm", 0))
+        d["detect_gender"] = bool(d.get("detect_gender", 0))
         d["config"] = json.loads(d.pop("config_json") or "{}")
         return d

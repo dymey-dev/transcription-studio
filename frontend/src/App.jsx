@@ -35,6 +35,8 @@ import {
 
 const CHUNK_UPLOAD_BYTES = 4 * 1024 * 1024;
 const PAGE_SIZE = 100;
+const JOBS_PAGE_SIZE = 15;
+const ISOLATED_PAGE_SIZE = 10;
 
 function formatClock(sec) {
   if (sec == null || Number.isNaN(sec)) return "00:00:00";
@@ -100,6 +102,7 @@ export default function App() {
   const [batchSize, setBatchSize] = useState(4);
   const [isolateBgm, setIsolateBgm] = useState(false);
   const [demucsModel, setDemucsModel] = useState("htdemucs");
+  const [detectGender, setDetectGender] = useState(true);
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [uploadPct, setUploadPct] = useState(0);
@@ -118,6 +121,8 @@ export default function App() {
   const [autoFollow, setAutoFollow] = useState(true);
   const [showWordChips, setShowWordChips] = useState(true);
   const [page, setPage] = useState(0);
+  const [jobsPage, setJobsPage] = useState(0);
+  const [isolatedPage, setIsolatedPage] = useState(0);
   const [editingSegId, setEditingSegId] = useState(null);
   const [editingText, setEditingText] = useState("");
   const activeSegRowRef = useRef(null);
@@ -306,6 +311,7 @@ export default function App() {
         strict_zero_drop: Boolean(strictZeroDrop),
         isolate_bgm: modeType === "isolate_only" ? true : Boolean(isolateBgm),
         demucs_model: demucsModel,
+        detect_gender: modeType === "isolate_only" ? false : Boolean(detectGender),
         job_type: modeType,
       };
 
@@ -390,6 +396,11 @@ export default function App() {
     await fetch(`/api/jobs/${jobId}/pause`, { method: "POST" });
   };
 
+  const handlePauseAll = async () => {
+    await fetch("/api/jobs/pause-all", { method: "POST" });
+    refreshDashboard();
+  };
+
   const handleResume = async (jobId) => {
     await fetch(`/api/jobs/${jobId}/resume`, { method: "POST" });
     setActiveJobId(jobId);
@@ -403,6 +414,21 @@ export default function App() {
       setActiveJobId(null);
     }
     fetch("/api/stats").then((r) => r.json()).then(setStats).catch(() => {});
+  };
+
+  const handleDeleteAll = async () => {
+    if (jobs.length === 0) return;
+    if (!window.confirm(t.deleteAllConfirm)) return;
+    const res = await fetch("/api/jobs", { method: "DELETE" });
+    if (res.ok) {
+      setJobs([]);
+      setActiveJobId(null);
+      setActiveJob(null);
+      setSegments([]);
+      setJobsPage(0);
+      setIsolatedPage(0);
+      fetch("/api/stats").then((r) => r.json()).then(setStats).catch(() => {});
+    }
   };
 
   const seekTo = (sec) => {
@@ -451,6 +477,13 @@ export default function App() {
     return filteredSegments.slice(start, start + PAGE_SIZE);
   }, [filteredSegments, safePage]);
 
+  const totalJobPages = Math.max(1, Math.ceil(jobs.length / JOBS_PAGE_SIZE));
+  const safeJobsPage = Math.min(jobsPage, totalJobPages - 1);
+  const pagedJobs = useMemo(() => {
+    const start = safeJobsPage * JOBS_PAGE_SIZE;
+    return jobs.slice(start, start + JOBS_PAGE_SIZE);
+  }, [jobs, safeJobsPage]);
+
   const activeSegIndex = useMemo(() => {
     if (!filteredSegments.length) return -1;
     let lo = 0;
@@ -488,10 +521,21 @@ export default function App() {
   }, [activeJob, stemSource]);
 
   const hasDemucsStems = Boolean(activeJob?.vocals_path || activeJob?.bgm_path);
+  const hasActiveJobs = useMemo(
+    () => jobs.some((j) => ["queued", "extracting", "running"].includes(j.status)),
+    [jobs]
+  );
   const isolatedJobs = useMemo(
     () => jobs.filter((j) => j.isolate_bgm || j.vocals_path || j.job_type === "isolate_only"),
     [jobs]
   );
+
+  const totalIsolatedPages = Math.max(1, Math.ceil(isolatedJobs.length / ISOLATED_PAGE_SIZE));
+  const safeIsolatedPage = Math.min(isolatedPage, totalIsolatedPages - 1);
+  const pagedIsolatedJobs = useMemo(() => {
+    const start = safeIsolatedPage * ISOLATED_PAGE_SIZE;
+    return isolatedJobs.slice(start, start + ISOLATED_PAGE_SIZE);
+  }, [isolatedJobs, safeIsolatedPage]);
 
   const renderSourceSelector = () => (
     <div className="space-y-3">
@@ -725,14 +769,41 @@ export default function App() {
               <div className="card bg-base-100 border border-base-300">
                 <div className="card-body p-4">
                   <div className="flex items-center justify-between mb-2">
-                    <h2 className="card-title text-base">{t.navOverview}</h2>
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-ghost"
-                      onClick={refreshDashboard}
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                    </button>
+                    <h2 className="card-title text-base">
+                      {t.navOverview}
+                      {jobs.length > 0 && (
+                        <span className="badge badge-sm badge-ghost font-mono">{jobs.length}</span>
+                      )}
+                    </h2>
+                    <div className="flex items-center gap-2">
+                      {hasActiveJobs && (
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-outline btn-warning gap-1"
+                          onClick={handlePauseAll}
+                        >
+                          <Pause className="w-3.5 h-3.5" />
+                          {t.pauseAllBtn}
+                        </button>
+                      )}
+                      {jobs.length > 0 && (
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-outline btn-error gap-1"
+                          onClick={handleDeleteAll}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          {t.deleteAllBtn}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        onClick={refreshDashboard}
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
 
                   {jobs.length === 0 ? (
@@ -754,7 +825,7 @@ export default function App() {
                           </tr>
                         </thead>
                         <tbody>
-                          {jobs.map((job) => {
+                          {pagedJobs.map((job) => {
                             const pct = Math.round((job.progress || 0) * 100);
                             const typeLabel =
                               job.job_type === "isolate_only"
@@ -839,6 +910,34 @@ export default function App() {
                           })}
                         </tbody>
                       </table>
+                      {totalJobPages > 1 && (
+                        <div className="flex items-center justify-between pt-3 px-1">
+                          <span className="text-xs text-base-content/60 font-mono">
+                            {safeJobsPage * JOBS_PAGE_SIZE + 1}–{Math.min((safeJobsPage + 1) * JOBS_PAGE_SIZE, jobs.length)} / {jobs.length}
+                          </span>
+                          <div className="join">
+                            <button
+                              type="button"
+                              className="join-item btn btn-xs"
+                              disabled={safeJobsPage === 0}
+                              onClick={() => setJobsPage((p) => Math.max(0, p - 1))}
+                            >
+                              {t.pagePrev}
+                            </button>
+                            <span className="join-item btn btn-xs btn-ghost no-animation font-mono">
+                              {safeJobsPage + 1} / {totalJobPages}
+                            </span>
+                            <button
+                              type="button"
+                              className="join-item btn btn-xs"
+                              disabled={safeJobsPage >= totalJobPages - 1}
+                              onClick={() => setJobsPage((p) => Math.min(totalJobPages - 1, p + 1))}
+                            >
+                              {t.pageNext}
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -937,6 +1036,19 @@ export default function App() {
                     </div>
                   </label>
 
+                  <label className="flex items-start gap-3 cursor-pointer p-2.5 rounded-box bg-base-200">
+                    <input
+                      type="checkbox"
+                      className="toggle toggle-primary toggle-sm mt-0.5"
+                      checked={detectGender}
+                      onChange={(e) => setDetectGender(e.target.checked)}
+                    />
+                    <div className="text-xs">
+                      <div className="font-semibold">{t.detectGenderToggle}</div>
+                      <div className="text-base-content/60">{t.detectGenderDesc}</div>
+                    </div>
+                  </label>
+
                   {/* Demucs BGM Isolation Option */}
                   <div className="p-3 rounded-box bg-base-200 space-y-2 border border-base-300">
                     <label className="flex items-start gap-3 cursor-pointer">
@@ -1032,17 +1144,41 @@ export default function App() {
               <div className="lg:col-span-3 card bg-base-100 border border-base-300">
                 <div className="card-body p-3 space-y-2">
                   <div className="flex items-center justify-between">
-                    <h3 className="font-semibold text-sm">{t.kpiTotalJobs}</h3>
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-ghost"
-                      onClick={refreshDashboard}
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                    </button>
+                    <h3 className="font-semibold text-sm">
+                      {t.kpiTotalJobs} ({jobs.length})
+                    </h3>
+                    <div className="flex items-center gap-1">
+                      {hasActiveJobs && (
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-ghost text-warning"
+                          title={t.pauseAllBtn}
+                          onClick={handlePauseAll}
+                        >
+                          <Pause className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {jobs.length > 0 && (
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-ghost text-error"
+                          title={t.deleteAllBtn}
+                          onClick={handleDeleteAll}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        onClick={refreshDashboard}
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
                   <div className="space-y-1.5 max-h-[38rem] overflow-y-auto">
-                    {jobs.map((job) => {
+                    {pagedJobs.map((job) => {
                       const pct = Math.round((job.progress || 0) * 100);
                       return (
                         <div
@@ -1063,6 +1199,29 @@ export default function App() {
                       );
                     })}
                   </div>
+                  {totalJobPages > 1 && (
+                    <div className="flex items-center justify-between pt-2 border-t border-base-300">
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        disabled={safeJobsPage === 0}
+                        onClick={() => setJobsPage((p) => Math.max(0, p - 1))}
+                      >
+                        {t.pagePrev}
+                      </button>
+                      <span className="text-xs font-mono text-base-content/70">
+                        {safeJobsPage + 1} / {totalJobPages}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        disabled={safeJobsPage >= totalJobPages - 1}
+                        onClick={() => setJobsPage((p) => Math.min(totalJobPages - 1, p + 1))}
+                      >
+                        {t.pageNext}
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -1505,14 +1664,21 @@ export default function App() {
               <div className="lg:col-span-7 space-y-3">
                 <div className="card bg-base-100 border border-base-300">
                   <div className="card-body p-4 space-y-3">
-                    <h2 className="card-title text-base">{t.isolatedResultsTitle}</h2>
+                    <div className="flex items-center justify-between">
+                      <h2 className="card-title text-base">
+                        {t.isolatedResultsTitle}
+                        {isolatedJobs.length > 0 && (
+                          <span className="badge badge-sm badge-ghost font-mono">{isolatedJobs.length}</span>
+                        )}
+                      </h2>
+                    </div>
                     {isolatedJobs.length === 0 ? (
                       <div className="py-12 text-center text-sm text-base-content/60">
                         {t.noJobs}
                       </div>
                     ) : (
                       <div className="space-y-3">
-                        {isolatedJobs.map((job) => {
+                        {pagedIsolatedJobs.map((job) => {
                           const pct = Math.round((job.progress || 0) * 100);
                           const ready = Boolean(job.vocals_path && job.bgm_path);
                           return (
@@ -1603,6 +1769,34 @@ export default function App() {
                             </div>
                           );
                         })}
+                        {totalIsolatedPages > 1 && (
+                          <div className="flex items-center justify-between pt-2">
+                            <span className="text-xs text-base-content/60 font-mono">
+                              {safeIsolatedPage * ISOLATED_PAGE_SIZE + 1}–{Math.min((safeIsolatedPage + 1) * ISOLATED_PAGE_SIZE, isolatedJobs.length)} / {isolatedJobs.length}
+                            </span>
+                            <div className="join">
+                              <button
+                                type="button"
+                                className="join-item btn btn-xs"
+                                disabled={safeIsolatedPage === 0}
+                                onClick={() => setIsolatedPage((p) => Math.max(0, p - 1))}
+                              >
+                                {t.pagePrev}
+                              </button>
+                              <span className="join-item btn btn-xs btn-ghost no-animation font-mono">
+                                {safeIsolatedPage + 1} / {totalIsolatedPages}
+                              </span>
+                              <button
+                                type="button"
+                                className="join-item btn btn-xs"
+                                disabled={safeIsolatedPage >= totalIsolatedPages - 1}
+                                onClick={() => setIsolatedPage((p) => Math.min(totalIsolatedPages - 1, p + 1))}
+                              >
+                                {t.pageNext}
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

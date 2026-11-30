@@ -24,6 +24,7 @@ from .audio_pipeline import (
     try_concat_video_copy,
 )
 from .bgm_isolator import convert_wav_to_16k_mono, isolate_vocals_and_bgm
+from .gender_detector import get_gender_detector, tag_segments_with_gender
 from .hardware import ExecutionProfile
 from .storage import TranscriptStore
 
@@ -453,6 +454,10 @@ class JobRunner:
             batched_pipe = BatchedInferencePipeline(model=model) if profile.use_batched else None
 
             strict_zero_drop = bool(job.get("strict_zero_drop", True))
+            detect_gender = bool(job.get("detect_gender", False))
+            gender_detector = get_gender_detector() if detect_gender else None
+            if gender_detector is not None:
+                gender_detector.preload()
             req_lang = None if job.get("language") in (None, "", "auto") else job["language"]
             detected_lang = job.get("detected_language") or req_lang
 
@@ -559,6 +564,14 @@ class JobRunner:
                     keep_end_sec=keep_end,
                     prev_tail_words=prev_tail_words,
                 )
+                if gender_detector is not None and clean_segs:
+                    tag_segments_with_gender(
+                        clean_segs,
+                        audio_slice,
+                        chunk_offset_sec=c_start,
+                        sr=SAMPLE_RATE,
+                        detector=gender_detector,
+                    )
                 saved_segs = self.store.mark_chunk_done(job_id, c_idx, clean_segs)
 
                 completed_count += 1

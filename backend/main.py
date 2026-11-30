@@ -75,6 +75,7 @@ class LocalJobRequest(BaseModel):
     strict_zero_drop: bool = True
     isolate_bgm: bool = False
     demucs_model: str = "htdemucs"
+    detect_gender: bool = False
     job_type: str = "transcribe"
 
 
@@ -92,6 +93,7 @@ class UploadCompleteRequest(BaseModel):
     strict_zero_drop: bool = True
     isolate_bgm: bool = False
     demucs_model: str = "htdemucs"
+    detect_gender: bool = False
     job_type: str = "transcribe"
 
 
@@ -120,6 +122,7 @@ def _build_and_start_job(
     strict_zero_drop: bool,
     isolate_bgm: bool = False,
     demucs_model: str = "htdemucs",
+    detect_gender: bool = False,
     job_type: str = "transcribe",
 ) -> dict[str, Any]:
     hw = detect_hardware()
@@ -148,6 +151,7 @@ def _build_and_start_job(
         "overlap_sec": profile.overlap_sec,
         "isolate_bgm": isolate_bgm,
         "demucs_model": demucs_model,
+        "detect_gender": detect_gender,
         "job_type": job_type,
     }
     job = store.create_job(
@@ -161,6 +165,7 @@ def _build_and_start_job(
         config=config,
         isolate_bgm=isolate_bgm,
         demucs_model=demucs_model,
+        detect_gender=detect_gender,
         job_type=job_type,
     )
     runner.start_job(job_id, profile)
@@ -175,7 +180,7 @@ def api_system() -> dict[str, Any]:
 
 @app.get("/api/stats")
 def api_stats() -> dict[str, Any]:
-    jobs = store.list_jobs(limit=500)
+    jobs = store.list_jobs(limit=5000)
     total_dur = sum(float(j.get("duration_sec") or 0.0) for j in jobs)
     completed = [j for j in jobs if j.get("status") == "completed"]
     active = [j for j in jobs if j.get("status") in ("queued", "extracting", "running")]
@@ -304,6 +309,7 @@ def api_upload_complete(req: UploadCompleteRequest) -> dict[str, Any]:
         strict_zero_drop=req.strict_zero_drop,
         isolate_bgm=req.isolate_bgm,
         demucs_model=req.demucs_model,
+        detect_gender=req.detect_gender,
         job_type=req.job_type,
     )
 
@@ -340,6 +346,7 @@ def api_create_local_job(req: LocalJobRequest) -> dict[str, Any]:
                     strict_zero_drop=req.strict_zero_drop,
                     isolate_bgm=req.isolate_bgm,
                     demucs_model=req.demucs_model,
+                    detect_gender=req.detect_gender,
                     job_type=req.job_type,
                 )
                 for f in media_files
@@ -360,6 +367,7 @@ def api_create_local_job(req: LocalJobRequest) -> dict[str, Any]:
             strict_zero_drop=req.strict_zero_drop,
             isolate_bgm=req.isolate_bgm,
             demucs_model=req.demucs_model,
+            detect_gender=req.detect_gender,
             job_type=req.job_type,
         )
         return {"jobs": [merged_job], "job": merged_job, "mode": "merge"}
@@ -378,14 +386,15 @@ def api_create_local_job(req: LocalJobRequest) -> dict[str, Any]:
         strict_zero_drop=req.strict_zero_drop,
         isolate_bgm=req.isolate_bgm,
         demucs_model=req.demucs_model,
+        detect_gender=req.detect_gender,
         job_type=req.job_type,
     )
     return {"jobs": [job], "job": job, "mode": "file"}
 
 
 @app.get("/api/jobs")
-def api_list_jobs() -> list[dict[str, Any]]:
-    return store.list_jobs()
+def api_list_jobs(limit: int = Query(default=2000, ge=1, le=10000)) -> list[dict[str, Any]]:
+    return store.list_jobs(limit=limit)
 
 
 @app.get("/api/jobs/{job_id}")
@@ -395,6 +404,17 @@ def api_get_job(job_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Job not found")
     segments = store.get_segments(job_id)
     return {"job": job, "segments": segments}
+
+
+@app.post("/api/jobs/pause-all")
+def api_pause_all_jobs() -> dict[str, int]:
+    jobs = store.list_jobs(limit=10000)
+    pausing = 0
+    for job in jobs:
+        if job.get("status") in ("queued", "extracting", "running"):
+            runner.cancel_job(job["id"])
+            pausing += 1
+    return {"pausing": pausing}
 
 
 @app.post("/api/jobs/{job_id}/pause")
@@ -430,14 +450,8 @@ def api_resume_job(job_id: str) -> dict[str, str]:
     return {"status": "resumed"}
 
 
-@app.delete("/api/jobs/{job_id}")
-def api_delete_job(job_id: str) -> dict[str, bool]:
-    job = store.get_job(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
-    runner.cancel_job(job_id)
-    store.delete_job(job_id)
-
+def _cleanup_job_files(job: dict[str, Any]) -> None:
+    job_id = job["id"]
     work_path = WORK_DIR / job_id
     if work_path.exists():
         shutil.rmtree(work_path, ignore_errors=True)
@@ -450,6 +464,27 @@ def api_delete_job(job_id: str) -> dict[str, bool]:
     except Exception:
         pass
 
+
+@app.delete("/api/jobs")
+def api_delete_all_jobs() -> dict[str, int]:
+    jobs = store.list_jobs(limit=10000)
+    deleted = 0
+    for job in jobs:
+        runner.cancel_job(job["id"])
+        if store.delete_job(job["id"]):
+            deleted += 1
+        _cleanup_job_files(job)
+    return {"deleted": deleted}
+
+
+@app.delete("/api/jobs/{job_id}")
+def api_delete_job(job_id: str) -> dict[str, bool]:
+    job = store.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    runner.cancel_job(job_id)
+    store.delete_job(job_id)
+    _cleanup_job_files(job)
     return {"deleted": True}
 
 

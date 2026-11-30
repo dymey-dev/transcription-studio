@@ -23,6 +23,7 @@ from backend.audio_pipeline import (
     plan_zero_drop_chunks,
 )
 from backend.exporters import export_csv, export_json, export_srt, export_txt, export_vtt
+from backend.gender_detector import get_gender_detector, normalize_wav2vec2, tag_segments_with_gender
 from backend.hardware import detect_hardware, resolve_profile
 from backend.main import app
 from backend.storage import TranscriptStore
@@ -358,6 +359,24 @@ def test_demucs_isolation_and_whisper_pipeline() -> None:
         assert "vocal" in text or "isolation" in text or "demucs" in text
 
 
+def test_gender_detection_onnx_tagging() -> None:
+    t = np.linspace(0, 1.5, int(1.5 * SAMPLE_RATE), endpoint=False, dtype=np.float32)
+    # 130 Hz fundamental + harmonics (male-like pitch) and 230 Hz (female-like pitch)
+    male_wave = (0.3 * np.sin(2 * np.pi * 130 * t) + 0.15 * np.sin(2 * np.pi * 260 * t)).astype(np.float32)
+    normed = normalize_wav2vec2(male_wave)
+    assert abs(float(np.mean(normed))) < 1e-5
+    assert abs(float(np.std(normed)) - 1.0) < 1e-3
+
+    det = get_gender_detector()
+    det.preload()
+    segs = [
+        {"segment_index": 0, "start_sec": 10.0, "end_sec": 11.4, "text": "Hello world", "words": []},
+    ]
+    tagged = tag_segments_with_gender(segs, male_wave, chunk_offset_sec=10.0, sr=SAMPLE_RATE, detector=det)
+    assert tagged[0]["gender"] in ("Male", "Female")
+    assert tagged[0]["text"].startswith(f"[{tagged[0]['gender']}] Hello world")
+
+
 if __name__ == "__main__":
     test_hardware_profiles()
     print("[PASS] test_hardware_profiles")
@@ -375,3 +394,5 @@ if __name__ == "__main__":
     print("[PASS] test_real_whisper_end_to_end_and_api")
     test_demucs_isolation_and_whisper_pipeline()
     print("[PASS] test_demucs_isolation_and_whisper_pipeline")
+    test_gender_detection_onnx_tagging()
+    print("[PASS] test_gender_detection_onnx_tagging")
