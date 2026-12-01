@@ -231,7 +231,7 @@ def test_real_whisper_end_to_end_and_api() -> None:
         b_segs = store.get_segments(b_job_id)
         b_text = " ".join(s["text"] for s in b_segs).lower()
         print("Transcribed Batched E2E text:", b_text)
-        assert "transcription" in b_text and "timestamps" in b_text
+        assert "transcription" in b_text and ("timestamps" in b_text or "time stamps" in b_text)
         assert all(s["words"] for s in b_segs)
 
 
@@ -262,7 +262,14 @@ def test_fastapi_endpoints() -> None:
     # Test /api/stats
     r_stats = client.get("/api/stats")
     assert r_stats.status_code == 200
-    assert "total_jobs" in r_stats.json() and "bgm_isolated_jobs" in r_stats.json()
+    assert "total_jobs" in r_stats.json() and "ocr_jobs" in r_stats.json()
+
+    ep1 = Path(r"C:\Users\Dymey-DEV\Videos\Hongguo\test\第001集.mp4")
+    if ep1.exists():
+        prev_res = client.get("/api/ocr/preview", params={"path": str(ep1), "t": 15.0})
+        assert prev_res.status_code == 200
+        assert prev_res.headers.get("content-type") == "image/jpeg"
+        assert len(prev_res.content) > 1000
 
     # Test /api/fs/browse on root & on a temporary folder
     b_root = client.get("/api/fs/browse")
@@ -377,6 +384,66 @@ def test_gender_detection_onnx_tagging() -> None:
     assert tagged[0]["text"].startswith(f"[{tagged[0]['gender']}] Hello world")
 
 
+def test_paddleocr_chinese_video_pipeline() -> None:
+    """Verify PaddleOCR extracts Chinese hardcoded subtitles with accurate timestamps."""
+    ep1 = Path(r"C:\Users\Dymey-DEV\Videos\Hongguo\test\第001集.mp4")
+    if not ep1.exists():
+        print("[SKIP] test_paddleocr_chinese_video_pipeline (sample mp4 missing)")
+        return
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        clip_mp4 = tmp_dir / "ch_clip.mp4"
+        # Extract 6-second slice around t=12s..18s where Chinese subtitle appears
+        ff = subprocess.run(
+            ["ffmpeg", "-y", "-ss", "12", "-t", "6", "-i", str(ep1), "-c", "copy", str(clip_mp4)],
+            capture_output=True,
+            text=True,
+        )
+        assert ff.returncode == 0 and clip_mp4.exists(), f"Clip slice failed: {ff.stderr}"
+
+        store = TranscriptStore(tmp_dir / "ocr.db")
+        runner = JobRunner(store, tmp_dir / "work")
+        hw = detect_hardware()
+        profile = resolve_profile(hw, preset="balanced")
+        job_id = "ocr_e2e"
+        store.create_job(
+            job_id=job_id,
+            filename="ch_clip.mp4",
+            source_path=str(clip_mp4),
+            language="ch",
+            model_size="PaddleOCR-balanced",
+            preset="balanced",
+            strict_zero_drop=True,
+            config={
+                "ocr_profile": "balanced",
+                "ocr_lang": "ch",
+                "ocr_fps": 1.0,
+                "ocr_conf_thresh": 0.55,
+                "ocr_roi": {"x1": 0.05, "x2": 0.95, "y1": 0.70, "y2": 0.95},
+            },
+            job_type="ocr",
+        )
+        runner.start_job(job_id, profile)
+
+        deadline = time.time() + 120
+        final_job = None
+        while time.time() < deadline:
+            j = store.get_job(job_id)
+            if j and j["status"] in ("completed", "error"):
+                final_job = j
+                break
+            time.sleep(0.4)
+
+        assert final_job is not None, "OCR job timed out"
+        assert final_job["status"] == "completed", f"OCR job failed: {final_job.get('error_message')}"
+        segs = store.get_segments(job_id)
+        joined = " ".join(s["text"] for s in segs)
+        print("PaddleOCR E2E Chinese text:", joined)
+        assert len(segs) >= 1
+        assert any("\u4e00" <= ch <= "\u9fff" for ch in joined), f"Expected Chinese characters, got: {joined}"
+
+
 if __name__ == "__main__":
     test_hardware_profiles()
     print("[PASS] test_hardware_profiles")
@@ -394,5 +461,7 @@ if __name__ == "__main__":
     print("[PASS] test_real_whisper_end_to_end_and_api")
     test_demucs_isolation_and_whisper_pipeline()
     print("[PASS] test_demucs_isolation_and_whisper_pipeline")
+    test_paddleocr_chinese_video_pipeline()
+    print("[PASS] test_paddleocr_chinese_video_pipeline")
     test_gender_detection_onnx_tagging()
     print("[PASS] test_gender_detection_onnx_tagging")

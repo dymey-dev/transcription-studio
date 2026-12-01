@@ -9,5 +9,7 @@ sse-starlette>=2.1.0
 demucs>=4.0.0
 torch>=2.2.0
 torchaudio>=2.2.0
+paddlepaddle>=3.0.0
+paddleocr>=3.0.0
 onnxruntime>=1.18.0
 huggingface_hub>=0.24.0

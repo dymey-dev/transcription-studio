@@ -273,6 +273,46 @@ class TranscriptStore:
             )
             return inserted
 
+    def append_segments(
+        self,
+        job_id: str,
+        batch_index: int,
+        segments: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Append streamed OCR segments without replacing earlier batches."""
+        if not segments:
+            return []
+        with self._lock, self._connect() as conn:
+            inserted: list[dict[str, Any]] = []
+            for seg in segments:
+                cur = conn.execute(
+                    """
+                    INSERT INTO segments (
+                        job_id, chunk_index, segment_index, start_sec, end_sec,
+                        text, words_json, avg_logprob, no_speech_prob
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        job_id,
+                        batch_index,
+                        seg["segment_index"],
+                        seg["start_sec"],
+                        seg["end_sec"],
+                        seg["text"],
+                        json.dumps(seg.get("words", []), ensure_ascii=False),
+                        seg.get("avg_logprob"),
+                        seg.get("no_speech_prob"),
+                    ),
+                )
+                item = dict(seg)
+                item["id"] = cur.lastrowid
+                inserted.append(item)
+            return inserted
+
+    def clear_job_segments(self, job_id: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM segments WHERE job_id = ?", (job_id,))
+
     def get_segments(self, job_id: str) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
             rows = conn.execute(

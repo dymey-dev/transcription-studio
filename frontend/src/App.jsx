@@ -18,6 +18,7 @@ import {
   Play,
   PlusCircle,
   RefreshCw,
+  ScanText,
   Search,
   ShieldCheck,
   Sparkles,
@@ -29,6 +30,8 @@ import {
 import {
   DEMUCS_MODELS,
   MODEL_OPTIONS,
+  OCR_LANGUAGES,
+  OCR_PROFILES,
   TRANSLATIONS,
   WHISPER_LANGUAGES,
 } from "./i18n.js";
@@ -103,6 +106,16 @@ export default function App() {
   const [isolateBgm, setIsolateBgm] = useState(false);
   const [demucsModel, setDemucsModel] = useState("htdemucs");
   const [detectGender, setDetectGender] = useState(true);
+
+  // PaddleOCR state
+  const [ocrProfile, setOcrProfile] = useState("balanced");
+  const [ocrLang, setOcrLang] = useState("ch");
+  const [ocrFps, setOcrFps] = useState(2.0);
+  const [ocrConf, setOcrConf] = useState(0.55);
+  const [ocrRoi, setOcrRoi] = useState({ x1: 0.05, x2: 0.95, y1: 0.70, y2: 0.95 });
+  const [ocrPreviewSec, setOcrPreviewSec] = useState(15);
+  const [ocrPreviewUrl, setOcrPreviewUrl] = useState("");
+  const [ocrPreviewLoading, setOcrPreviewLoading] = useState(false);
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [uploadPct, setUploadPct] = useState(0);
@@ -309,10 +322,15 @@ export default function App() {
         use_batched: Boolean(useBatched),
         batch_size: Number(batchSize),
         strict_zero_drop: Boolean(strictZeroDrop),
-        isolate_bgm: modeType === "isolate_only" ? true : Boolean(isolateBgm),
+        isolate_bgm: modeType === "isolate_only" ? true : (modeType === "ocr" ? false : Boolean(isolateBgm)),
         demucs_model: demucsModel,
-        detect_gender: modeType === "isolate_only" ? false : Boolean(detectGender),
+        detect_gender: modeType === "transcribe" ? Boolean(detectGender) : false,
         job_type: modeType,
+        ocr_profile: ocrProfile,
+        ocr_lang: ocrLang,
+        ocr_fps: Number(ocrFps),
+        ocr_conf_thresh: Number(ocrConf),
+        ocr_roi: ocrRoi,
       };
 
       let createdJobs = [];
@@ -380,7 +398,7 @@ export default function App() {
       if (createdJobs.length > 0) {
         setJobs((prev) => [...createdJobs, ...prev]);
         setActiveJobId(createdJobs[0].id);
-        if (modeType === "transcribe") {
+        if (modeType === "transcribe" || modeType === "ocr") {
           setNavView("studio");
         }
       }
@@ -389,6 +407,32 @@ export default function App() {
     } finally {
       setIsSubmitting(false);
       setUploadPct(0);
+    }
+  };
+
+  const loadOcrPreview = async () => {
+    if (!localPath.trim()) {
+      setErrorBanner("Enter or browse a local video/folder path first to preview a frame.");
+      return;
+    }
+    setErrorBanner("");
+    setOcrPreviewLoading(true);
+    try {
+      const url = `/api/ocr/preview?path=${encodeURIComponent(localPath.trim())}&t=${Number(ocrPreviewSec) || 0}&_=${Date.now()}`;
+      const res = await fetch(url);
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || "Failed to load video frame preview");
+      }
+      const blob = await res.blob();
+      setOcrPreviewUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return URL.createObjectURL(blob);
+      });
+    } catch (err) {
+      setErrorBanner(err.message || String(err));
+    } finally {
+      setOcrPreviewLoading(false);
     }
   };
 
@@ -634,6 +678,7 @@ export default function App() {
               {navView === "create" && t.navCreate}
               {navView === "studio" && t.navStudio}
               {navView === "isolator" && t.navIsolator}
+              {navView === "ocr" && t.navOcr}
             </div>
           </div>
 
@@ -828,7 +873,9 @@ export default function App() {
                           {pagedJobs.map((job) => {
                             const pct = Math.round((job.progress || 0) * 100);
                             const typeLabel =
-                              job.job_type === "isolate_only"
+                              job.job_type === "ocr"
+                                ? t.typeOcr
+                                : job.job_type === "isolate_only"
                                 ? t.typeIsolateOnly
                                 : job.isolate_bgm
                                 ? t.typeTranscribeBgm
@@ -1804,6 +1851,242 @@ export default function App() {
               </div>
             </div>
           )}
+
+          {/* VIEW 5: PADDLEOCR CHINESE VIDEO HARDSUB EXTRACTOR */}
+          {navView === "ocr" && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  submitJob("ocr");
+                }}
+                className="lg:col-span-6 card bg-base-100 border border-base-300"
+              >
+                <div className="card-body p-4 space-y-3">
+                  <div className="flex items-center gap-2">
+                    <ScanText className="w-5 h-5 text-info" />
+                    <h2 className="card-title text-base">{t.ocrTitle}</h2>
+                  </div>
+                  <p className="text-xs text-base-content/70">{t.ocrSubtitle}</p>
+
+                  {renderSourceSelector()}
+
+                  <div className="divider my-1" />
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <fieldset className="fieldset">
+                      <legend className="fieldset-legend">{t.ocrProfileLabel}</legend>
+                      <select
+                        className="select select-sm w-full"
+                        value={ocrProfile}
+                        onChange={(e) => setOcrProfile(e.target.value)}
+                      >
+                        {OCR_PROFILES.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.label}
+                          </option>
+                        ))}
+                      </select>
+                    </fieldset>
+                    <fieldset className="fieldset">
+                      <legend className="fieldset-legend">{t.ocrLangLabel}</legend>
+                      <select
+                        className="select select-sm w-full"
+                        value={ocrLang}
+                        onChange={(e) => setOcrLang(e.target.value)}
+                      >
+                        {OCR_LANGUAGES.map((l) => (
+                          <option key={l.code} value={l.code}>
+                            {l.label}
+                          </option>
+                        ))}
+                      </select>
+                    </fieldset>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <fieldset className="fieldset">
+                      <legend className="fieldset-legend">{t.ocrFpsLabel}</legend>
+                      <select
+                        className="select select-sm w-full"
+                        value={ocrFps}
+                        onChange={(e) => setOcrFps(Number(e.target.value))}
+                      >
+                        <option value={1}>1.0 FPS (Fastest)</option>
+                        <option value={1.5}>1.5 FPS</option>
+                        <option value={2}>2.0 FPS (Recommended)</option>
+                        <option value={3}>3.0 FPS (Fast dialogue)</option>
+                      </select>
+                    </fieldset>
+                    <fieldset className="fieldset">
+                      <legend className="fieldset-legend">{t.ocrConfLabel}</legend>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min="0.2"
+                        max="0.95"
+                        className="input input-sm w-full"
+                        value={ocrConf}
+                        onChange={(e) => setOcrConf(e.target.value)}
+                      />
+                    </fieldset>
+                  </div>
+
+                  {isSubmitting && uploadPct > 0 && (
+                    <progress
+                      className="progress progress-info w-full"
+                      value={uploadPct}
+                      max="100"
+                    />
+                  )}
+
+                  <button
+                    type="submit"
+                    className="btn btn-primary w-full"
+                    disabled={isSubmitting}
+                  >
+                    <ScanText className="w-4 h-4" />
+                    {isSubmitting ? t.uploading : t.startOcrBtn}
+                  </button>
+                </div>
+              </form>
+
+              {/* Subtitle ROI Box Visual Configurator */}
+              <div className="lg:col-span-6 card bg-base-100 border border-base-300">
+                <div className="card-body p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="font-semibold text-sm">{t.ocrRoiTitle}</h3>
+                    {inputTab === "local" && (
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          min="0"
+                          step="1"
+                          className="input input-xs w-20 font-mono"
+                          title={t.ocrPreviewTimeLabel}
+                          value={ocrPreviewSec}
+                          onChange={(e) => setOcrPreviewSec(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-outline"
+                          disabled={ocrPreviewLoading}
+                          onClick={loadOcrPreview}
+                        >
+                          {ocrPreviewLoading ? "..." : t.ocrPreviewBtn}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="relative bg-neutral rounded-box overflow-hidden flex items-center justify-center min-h-56 max-h-96">
+                    {ocrPreviewUrl ? (
+                      <div className="relative inline-block">
+                        <img
+                          src={ocrPreviewUrl}
+                          alt="OCR frame preview"
+                          className="max-h-96 w-auto block"
+                        />
+                        <div
+                          className="absolute border-2 border-success bg-success/20 pointer-events-none"
+                          style={{
+                            top: `${ocrRoi.y1 * 100}%`,
+                            height: `${Math.max(0.05, ocrRoi.y2 - ocrRoi.y1) * 100}%`,
+                            left: `${ocrRoi.x1 * 100}%`,
+                            width: `${Math.max(0.05, ocrRoi.x2 - ocrRoi.x1) * 100}%`,
+                          }}
+                        />
+                      </div>
+                    ) : (
+                      <div className="relative w-full h-56 flex items-center justify-center text-xs text-neutral-content/60">
+                        <span>{t.ocrPreviewBtn}</span>
+                        <div
+                          className="absolute border-2 border-dashed border-success bg-success/15 pointer-events-none"
+                          style={{
+                            top: `${ocrRoi.y1 * 100}%`,
+                            height: `${Math.max(0.05, ocrRoi.y2 - ocrRoi.y1) * 100}%`,
+                            left: `${ocrRoi.x1 * 100}%`,
+                            width: `${Math.max(0.05, ocrRoi.x2 - ocrRoi.x1) * 100}%`,
+                          }}
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3 text-xs">
+                    <label className="space-y-1">
+                      <div className="flex justify-between">
+                        <span>{t.ocrTop}</span>
+                        <span className="font-mono">{Math.round(ocrRoi.y1 * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0"
+                        max="90"
+                        value={Math.round(ocrRoi.y1 * 100)}
+                        onChange={(e) => {
+                          const v = Number(e.target.value) / 100;
+                          setOcrRoi((r) => ({ ...r, y1: Math.min(v, r.y2 - 0.05) }));
+                        }}
+                        className="range range-xs range-success w-full"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <div className="flex justify-between">
+                        <span>{t.ocrBottom}</span>
+                        <span className="font-mono">{Math.round(ocrRoi.y2 * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="10"
+                        max="100"
+                        value={Math.round(ocrRoi.y2 * 100)}
+                        onChange={(e) => {
+                          const v = Number(e.target.value) / 100;
+                          setOcrRoi((r) => ({ ...r, y2: Math.max(v, r.y1 + 0.05) }));
+                        }}
+                        className="range range-xs range-success w-full"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <div className="flex justify-between">
+                        <span>{t.ocrLeft}</span>
+                        <span className="font-mono">{Math.round(ocrRoi.x1 * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0"
+                        max="85"
+                        value={Math.round(ocrRoi.x1 * 100)}
+                        onChange={(e) => {
+                          const v = Number(e.target.value) / 100;
+                          setOcrRoi((r) => ({ ...r, x1: Math.min(v, r.x2 - 0.1) }));
+                        }}
+                        className="range range-xs w-full"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <div className="flex justify-between">
+                        <span>{t.ocrRight}</span>
+                        <span className="font-mono">{Math.round(ocrRoi.x2 * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="15"
+                        max="100"
+                        value={Math.round(ocrRoi.x2 * 100)}
+                        onChange={(e) => {
+                          const v = Number(e.target.value) / 100;
+                          setOcrRoi((r) => ({ ...r, x2: Math.max(v, r.x1 + 0.1) }));
+                        }}
+                        className="range range-xs w-full"
+                      />
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
         </main>
       </div>
 
@@ -1859,6 +2142,16 @@ export default function App() {
               >
                 <AudioLines className="w-4 h-4" />
                 {t.navIsolator}
+              </button>
+            </li>
+            <li>
+              <button
+                type="button"
+                className={navView === "ocr" ? "menu-active" : ""}
+                onClick={() => setNavView("ocr")}
+              >
+                <ScanText className="w-4 h-4" />
+                {t.navOcr}
               </button>
             </li>
           </ul>

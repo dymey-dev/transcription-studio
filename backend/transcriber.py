@@ -26,6 +26,7 @@ from .audio_pipeline import (
 from .bgm_isolator import convert_wav_to_16k_mono, isolate_vocals_and_bgm
 from .gender_detector import get_gender_detector, tag_segments_with_gender
 from .hardware import ExecutionProfile
+from .ocr_pipeline import run_paddleocr_video
 from .storage import TranscriptStore
 
 _SENTENCE_END_RE = re.compile(r"[.!?។៕؟。！？]+$")
@@ -290,6 +291,91 @@ class JobRunner:
             job_type = job.get("job_type", "transcribe")
             demucs_model = job.get("demucs_model") or "htdemucs"
             base_progress = 0.45 if isolate_bgm else 0.10
+
+            # Optional Branch: PaddleOCR video hardcoded subtitle extraction
+            if job_type == "ocr":
+                cfg = job.get("config", {})
+                if source_path.is_dir():
+                    merged_mp4 = job_dir / "merged.mp4"
+                    if not merged_mp4.exists():
+                        try_concat_video_copy(list_media_files_in_dir(source_path), merged_mp4)
+
+                self.store.clear_job_segments(job_id)
+                self.store.update_job(job_id, status="running", stage="ocr_scanning", progress=0.01)
+                self._emit(job_id, "status", {"status": "running", "stage": "ocr_scanning", "progress": 0.01})
+
+                total_dur_ref = {"dur": float(job.get("duration_sec") or 0.0)}
+                batch_counter = {"n": 0}
+
+                def on_ocr_dur(dur: float) -> None:
+                    total_dur_ref["dur"] = dur
+                    self.store.update_job(job_id, duration_sec=round(dur, 3))
+
+                def on_ocr_batch(batch_segs: list[dict[str, Any]], pos_sec: float, speed: float) -> None:
+                    b_idx = batch_counter["n"]
+                    batch_counter["n"] += 1
+                    saved = self.store.append_segments(job_id, b_idx, batch_segs)
+                    dur = max(1.0, total_dur_ref["dur"])
+                    prog = min(0.995, pos_sec / dur)
+                    rem = max(0.0, dur - pos_sec)
+                    eta = round(rem / speed, 1) if speed > 0 else None
+                    self.store.update_job(
+                        job_id,
+                        progress=round(prog, 4),
+                        processed_sec=round(pos_sec, 2),
+                        speed_factor=speed,
+                        eta_sec=eta,
+                    )
+                    self._emit(
+                        job_id,
+                        "segments",
+                        {
+                            "chunk_index": b_idx,
+                            "completed_chunks": b_idx + 1,
+                            "total_chunks": 0,
+                            "progress": round(prog, 4),
+                            "processed_sec": round(pos_sec, 2),
+                            "duration_sec": round(total_dur_ref["dur"], 2),
+                            "speed_factor": speed,
+                            "eta_sec": eta,
+                            "detected_language": cfg.get("ocr_lang", "ch"),
+                            "segments": saved,
+                        },
+                    )
+
+                _, final_dur = run_paddleocr_video(
+                    source_path=source_path,
+                    ocr_profile=cfg.get("ocr_profile", profile.tier),
+                    ocr_lang=cfg.get("ocr_lang", "ch"),
+                    sample_fps=float(cfg.get("ocr_fps", 2.0)),
+                    roi=cfg.get("ocr_roi"),
+                    conf_thresh=float(cfg.get("ocr_conf_thresh", 0.55)),
+                    cpu_threads=profile.cpu_threads,
+                    on_duration=on_ocr_dur,
+                    on_batch_segments=on_ocr_batch,
+                    cancel_event=cancel_event,
+                )
+                self.store.update_job(
+                    job_id,
+                    status="completed",
+                    stage="completed",
+                    progress=1.0,
+                    duration_sec=round(final_dur, 3),
+                    processed_sec=round(final_dur, 2),
+                    detected_language=cfg.get("ocr_lang", "ch"),
+                    eta_sec=0.0,
+                )
+                self._emit(
+                    job_id,
+                    "completed",
+                    {
+                        "status": "completed",
+                        "progress": 1.0,
+                        "duration_sec": round(final_dur, 2),
+                        "detected_language": cfg.get("ocr_lang", "ch"),
+                    },
+                )
+                return
 
             # Optional Stage 1A: Demucs BGM & Vocals Isolation
             if isolate_bgm or job_type == "isolate_only":

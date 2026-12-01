@@ -29,6 +29,7 @@ from .audio_pipeline import (
 )
 from .exporters import export_csv, export_json, export_srt, export_txt, export_vtt
 from .hardware import detect_hardware, hardware_summary, resolve_profile
+from .ocr_pipeline import extract_preview_frame
 from .storage import TranscriptStore
 from .transcriber import JobRunner
 
@@ -77,6 +78,11 @@ class LocalJobRequest(BaseModel):
     demucs_model: str = "htdemucs"
     detect_gender: bool = False
     job_type: str = "transcribe"
+    ocr_profile: str = "balanced"
+    ocr_lang: str = "ch"
+    ocr_fps: float = 2.0
+    ocr_conf_thresh: float = 0.55
+    ocr_roi: dict[str, float] | None = None
 
 
 class UploadCompleteRequest(BaseModel):
@@ -95,6 +101,11 @@ class UploadCompleteRequest(BaseModel):
     demucs_model: str = "htdemucs"
     detect_gender: bool = False
     job_type: str = "transcribe"
+    ocr_profile: str = "balanced"
+    ocr_lang: str = "ch"
+    ocr_fps: float = 2.0
+    ocr_conf_thresh: float = 0.55
+    ocr_roi: dict[str, float] | None = None
 
 
 class SegmentPatchRequest(BaseModel):
@@ -124,6 +135,11 @@ def _build_and_start_job(
     demucs_model: str = "htdemucs",
     detect_gender: bool = False,
     job_type: str = "transcribe",
+    ocr_profile: str = "balanced",
+    ocr_lang: str = "ch",
+    ocr_fps: float = 2.0,
+    ocr_conf_thresh: float = 0.55,
+    ocr_roi: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     hw = detect_hardware()
     profile = resolve_profile(
@@ -153,13 +169,23 @@ def _build_and_start_job(
         "demucs_model": demucs_model,
         "detect_gender": detect_gender,
         "job_type": job_type,
+        "ocr_profile": ocr_profile,
+        "ocr_lang": ocr_lang,
+        "ocr_fps": ocr_fps,
+        "ocr_conf_thresh": ocr_conf_thresh,
+        "ocr_roi": ocr_roi or {"x1": 0.05, "x2": 0.95, "y1": 0.70, "y2": 0.95},
     }
+    display_model = (
+        f"PaddleOCR-{ocr_profile}"
+        if job_type == "ocr"
+        else profile.model_size
+    )
     job = store.create_job(
         job_id=job_id,
         filename=filename,
         source_path=str(source_path),
-        language=language or "auto",
-        model_size=profile.model_size,
+        language=ocr_lang if job_type == "ocr" else (language or "auto"),
+        model_size=display_model,
         preset=profile.tier,
         strict_zero_drop=strict_zero_drop,
         config=config,
@@ -185,6 +211,7 @@ def api_stats() -> dict[str, Any]:
     completed = [j for j in jobs if j.get("status") == "completed"]
     active = [j for j in jobs if j.get("status") in ("queued", "extracting", "running")]
     bgm_count = sum(1 for j in jobs if j.get("isolate_bgm") or j.get("vocals_path"))
+    ocr_count = sum(1 for j in jobs if j.get("job_type") == "ocr")
     speeds = [float(j["speed_factor"]) for j in completed if j.get("speed_factor")]
     avg_speed = round(sum(speeds) / len(speeds), 2) if speeds else 0.0
     return {
@@ -192,9 +219,30 @@ def api_stats() -> dict[str, Any]:
         "completed_jobs": len(completed),
         "active_jobs": len(active),
         "bgm_isolated_jobs": bgm_count,
+        "ocr_jobs": ocr_count,
         "total_duration_sec": round(total_dur, 1),
         "avg_speed_factor": avg_speed,
     }
+
+
+@app.get("/api/ocr/preview")
+def api_ocr_preview(path: str = Query(...), t: float = Query(default=10.0)) -> Response:
+    """Return a JPEG preview frame so the user can visually align the OCR subtitle box."""
+    try:
+        jpg_bytes, width, height, duration = extract_preview_frame(path, timestamp_sec=t)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return Response(
+        content=jpg_bytes,
+        media_type="image/jpeg",
+        headers={
+            "X-Video-Width": str(width),
+            "X-Video-Height": str(height),
+            "X-Video-Duration": str(duration),
+        },
+    )
 
 
 @app.get("/api/fs/browse")
@@ -288,15 +336,9 @@ async def api_upload_chunk(
     return {"written_bytes": written, "total_bytes": part_path.stat().st_size}
 
 
-@app.post("/api/upload/complete")
-def api_upload_complete(req: UploadCompleteRequest) -> dict[str, Any]:
-    target_dir = UPLOADS_DIR / re.sub(r"[^a-zA-Z0-9_-]", "", req.upload_id)
-    safe_name = _safe_filename(req.filename)
-    source_path = target_dir / safe_name
-    if not source_path.exists():
-        raise HTTPException(status_code=404, detail="Uploaded file missing")
+def _start_job_from_request(req: LocalJobRequest | UploadCompleteRequest, filename: str, source_path: Path) -> dict[str, Any]:
     return _build_and_start_job(
-        filename=safe_name,
+        filename=filename,
         source_path=source_path,
         language=req.language,
         preset=req.preset,
@@ -311,7 +353,22 @@ def api_upload_complete(req: UploadCompleteRequest) -> dict[str, Any]:
         demucs_model=req.demucs_model,
         detect_gender=req.detect_gender,
         job_type=req.job_type,
+        ocr_profile=req.ocr_profile,
+        ocr_lang=req.ocr_lang,
+        ocr_fps=req.ocr_fps,
+        ocr_conf_thresh=req.ocr_conf_thresh,
+        ocr_roi=req.ocr_roi,
     )
+
+
+@app.post("/api/upload/complete")
+def api_upload_complete(req: UploadCompleteRequest) -> dict[str, Any]:
+    target_dir = UPLOADS_DIR / re.sub(r"[^a-zA-Z0-9_-]", "", req.upload_id)
+    safe_name = _safe_filename(req.filename)
+    source_path = target_dir / safe_name
+    if not source_path.exists():
+        raise HTTPException(status_code=404, detail="Uploaded file missing")
+    return _start_job_from_request(req, safe_name, source_path)
 
 
 @app.post("/api/jobs/local")
@@ -332,63 +389,15 @@ def api_create_local_job(req: LocalJobRequest) -> dict[str, Any]:
             )
         if req.folder_mode == "queue":
             jobs_created = [
-                _build_and_start_job(
-                    filename=f"{resolved.name} / {f.name}",
-                    source_path=f,
-                    language=req.language,
-                    preset=req.preset,
-                    model_size=req.model_size,
-                    device=req.device,
-                    compute_type=req.compute_type,
-                    beam_size=req.beam_size,
-                    use_batched=req.use_batched,
-                    batch_size=req.batch_size,
-                    strict_zero_drop=req.strict_zero_drop,
-                    isolate_bgm=req.isolate_bgm,
-                    demucs_model=req.demucs_model,
-                    detect_gender=req.detect_gender,
-                    job_type=req.job_type,
-                )
+                _start_job_from_request(req, f"{resolved.name} / {f.name}", f)
                 for f in media_files
             ]
             return {"jobs": jobs_created, "job": jobs_created[0], "mode": "queue"}
 
-        merged_job = _build_and_start_job(
-            filename=f"{resolved.name} ({len(media_files)} files)",
-            source_path=resolved,
-            language=req.language,
-            preset=req.preset,
-            model_size=req.model_size,
-            device=req.device,
-            compute_type=req.compute_type,
-            beam_size=req.beam_size,
-            use_batched=req.use_batched,
-            batch_size=req.batch_size,
-            strict_zero_drop=req.strict_zero_drop,
-            isolate_bgm=req.isolate_bgm,
-            demucs_model=req.demucs_model,
-            detect_gender=req.detect_gender,
-            job_type=req.job_type,
-        )
+        merged_job = _start_job_from_request(req, f"{resolved.name} ({len(media_files)} files)", resolved)
         return {"jobs": [merged_job], "job": merged_job, "mode": "merge"}
 
-    job = _build_and_start_job(
-        filename=resolved.name,
-        source_path=resolved,
-        language=req.language,
-        preset=req.preset,
-        model_size=req.model_size,
-        device=req.device,
-        compute_type=req.compute_type,
-        beam_size=req.beam_size,
-        use_batched=req.use_batched,
-        batch_size=req.batch_size,
-        strict_zero_drop=req.strict_zero_drop,
-        isolate_bgm=req.isolate_bgm,
-        demucs_model=req.demucs_model,
-        detect_gender=req.detect_gender,
-        job_type=req.job_type,
-    )
+    job = _start_job_from_request(req, resolved.name, resolved)
     return {"jobs": [job], "job": job, "mode": "file"}
 
 
